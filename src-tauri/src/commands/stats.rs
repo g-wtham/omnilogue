@@ -29,6 +29,7 @@ mod path_safety_tests;
 mod recording_tests;
 pub(crate) mod session_files;
 pub mod usage_breakdown;
+use usage_breakdown::ranking::{intern_rates_until, rate_period_until};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 enum StatsProvider {
@@ -1118,7 +1119,26 @@ fn track_tool_usage_from_global_entry(
 
 /// Intermediate stats collected from a single session file (for parallel processing)
 type ModelUsageAggregate = (u32, u64, u64, u64, u64, u64, u64);
-type ModelContextUsageMap = HashMap<String, HashMap<u64, ModelContextStats>>;
+/// Bucket key inside a model: the earlier rate period the requests fall in
+/// (`until` of the price table's `earlierRates`, `None` for the latest
+/// rates) and the long-context tier threshold.
+type ContextBucketKey = (Option<&'static str>, u64);
+type ModelContextUsageMap = HashMap<String, HashMap<ContextBucketKey, ModelContextStats>>;
+
+/// The [`ContextBucketKey`] of an already-built bucket.
+fn context_bucket_key(bucket: &ModelContextStats) -> ContextBucketKey {
+    (
+        bucket.rates_until.as_deref().and_then(intern_rates_until),
+        bucket.min_context_tokens,
+    )
+}
+
+/// Order of a model's context buckets: rate period (latest rates first, then
+/// the earlier periods by date), then tier threshold.
+fn cmp_context_buckets(a: &ModelContextStats, b: &ModelContextStats) -> std::cmp::Ordering {
+    (a.rates_until.as_deref(), a.min_context_tokens)
+        .cmp(&(b.rates_until.as_deref(), b.min_context_tokens))
+}
 const UNKNOWN_MODEL_NAME: &str = "unknown";
 const MODEL_USAGE_KEY_SEPARATOR: char = '\u{1f}';
 
@@ -1364,7 +1384,7 @@ fn scan_session_file_for_global_stats(
                     reasoning_tokens,
                     tokens,
                 ),
-            ..
+            cache_creation_tokens_1h,
         } = dedup_token_totals(&mut seen_usage_keys, "", message_id, uuid, &usage);
         let source_cost = entry
             .cost_usd
@@ -1388,23 +1408,27 @@ fn scan_session_file_for_global_stats(
             .as_ref()
             .is_some_and(|message| message.model.is_some());
         if has_model || tokens > 0 || deduped_source_cost.is_some() {
-            let model_entry = stats
-                .model_usage
-                .entry(model_name.to_string())
-                .or_insert((0, 0, 0, 0, 0, 0, 0));
-            model_entry.0 += 1;
-            model_entry.1 += tokens;
-            model_entry.2 += input_tokens;
-            model_entry.3 += output_tokens;
-            model_entry.4 += cache_creation_tokens;
-            model_entry.5 += cache_read_tokens;
-            model_entry.6 += reasoning_tokens;
-            if let Some(cost_usd) = deduped_source_cost {
-                *stats
-                    .model_costs
-                    .entry(model_name.to_string())
-                    .or_insert(0.0) += cost_usd;
-            }
+            accumulate_model_usage(
+                &mut stats.model_usage,
+                &mut stats.model_context_usage,
+                &mut stats.model_costs,
+                ModelUsageUpdate {
+                    model_name,
+                    service_tier: usage.service_tier.as_deref(),
+                    totals: (
+                        input_tokens,
+                        output_tokens,
+                        cache_creation_tokens,
+                        cache_read_tokens,
+                        reasoning_tokens,
+                        tokens,
+                    ),
+                    cache_creation_tokens_1h,
+                    context_tokens: usage_context_tokens(&usage),
+                    source_cost: deduped_source_cost,
+                    timestamp: parsed_timestamp,
+                },
+            );
         }
 
         let Some(timestamp) = parsed_timestamp else {
@@ -1553,7 +1577,7 @@ fn build_global_session_file_stats_from_messages(
                     reasoning_tokens,
                     tokens,
                 ),
-            ..
+            cache_creation_tokens_1h,
         } = dedup_token_totals_msg(&mut seen_usage_keys, message, &usage);
         let deduped_source_cost = dedup_source_cost(
             &mut seen_cost_keys,
@@ -1570,24 +1594,27 @@ fn build_global_session_file_stats_from_messages(
         stats.token_distribution.cache_read += cache_read_tokens;
         stats.token_distribution.reasoning += reasoning_tokens;
         if message.model.is_some() || tokens > 0 || deduped_source_cost.is_some() {
-            let model_name = message.model.as_deref().unwrap_or(UNKNOWN_MODEL_NAME);
-            let model_entry = stats
-                .model_usage
-                .entry(model_name.to_string())
-                .or_insert((0, 0, 0, 0, 0, 0, 0));
-            model_entry.0 += 1;
-            model_entry.1 += tokens;
-            model_entry.2 += input_tokens;
-            model_entry.3 += output_tokens;
-            model_entry.4 += cache_creation_tokens;
-            model_entry.5 += cache_read_tokens;
-            model_entry.6 += reasoning_tokens;
-            if let Some(cost_usd) = deduped_source_cost {
-                *stats
-                    .model_costs
-                    .entry(model_name.to_string())
-                    .or_insert(0.0) += cost_usd;
-            }
+            accumulate_model_usage(
+                &mut stats.model_usage,
+                &mut stats.model_context_usage,
+                &mut stats.model_costs,
+                ModelUsageUpdate {
+                    model_name: message.model.as_deref().unwrap_or(UNKNOWN_MODEL_NAME),
+                    service_tier: usage.service_tier.as_deref(),
+                    totals: (
+                        input_tokens,
+                        output_tokens,
+                        cache_creation_tokens,
+                        cache_read_tokens,
+                        reasoning_tokens,
+                        tokens,
+                    ),
+                    cache_creation_tokens_1h,
+                    context_tokens: usage_context_tokens(&usage),
+                    source_cost: deduped_source_cost,
+                    timestamp: parsed_timestamp,
+                },
+            );
         }
 
         if let Some(timestamp) = parsed_timestamp {
@@ -1951,17 +1978,27 @@ fn collect_provider_global_file_stats(
                 stats.token_distribution.cache_read += cache_read_tokens;
                 stats.token_distribution.reasoning += record.reasoning_tokens;
 
-                let model_entry = stats
-                    .model_usage
-                    .entry(record.model.clone())
-                    .or_insert((0, 0, 0, 0, 0, 0, 0));
-                model_entry.0 += 1;
-                model_entry.1 += total_tokens;
-                model_entry.2 += input_tokens;
-                model_entry.3 += record.output_tokens;
-                model_entry.4 += cache_creation_tokens;
-                model_entry.5 += cache_read_tokens;
-                model_entry.6 += record.reasoning_tokens;
+                accumulate_model_usage(
+                    &mut stats.model_usage,
+                    &mut stats.model_context_usage,
+                    &mut stats.model_costs,
+                    ModelUsageUpdate {
+                        model_name: &record.model,
+                        service_tier: None,
+                        totals: (
+                            input_tokens,
+                            record.output_tokens,
+                            cache_creation_tokens,
+                            cache_read_tokens,
+                            record.reasoning_tokens,
+                            total_tokens,
+                        ),
+                        cache_creation_tokens_1h: 0,
+                        context_tokens: input_tokens + cache_creation_tokens + cache_read_tokens,
+                        source_cost: None,
+                        timestamp: Some(record.timestamp),
+                    },
+                );
 
                 let date = record.timestamp.format("%Y-%m-%d").to_string();
                 let daily_entry =
@@ -2188,6 +2225,7 @@ fn scan_session_file_for_project_stats(
                     cache_creation_tokens_1h,
                     context_tokens: usage_context_tokens(&usage),
                     source_cost: deduped_source_cost,
+                    timestamp: parsed_ts,
                 },
             );
         }
@@ -2864,6 +2902,7 @@ fn build_antigravity_session_token_stats(
                 cache_creation_tokens_1h: 0,
                 context_tokens: input_tokens + cache_creation_tokens + cache_read_tokens,
                 source_cost: None,
+                timestamp: Some(record.timestamp),
             },
         );
     }
@@ -2957,6 +2996,9 @@ struct ModelUsageUpdate<'a> {
     /// [`usage_context_tokens`]).
     context_tokens: u64,
     source_cost: Option<f64>,
+    /// Row timestamp: its UTC day picks the price table's rate period.
+    /// `None` prices the row at the model's latest rates.
+    timestamp: Option<DateTime<Utc>>,
 }
 
 fn accumulate_model_usage(
@@ -2972,6 +3014,7 @@ fn accumulate_model_usage(
         cache_creation_tokens_1h,
         context_tokens,
         source_cost,
+        timestamp,
     } = update;
     let (
         input_tokens,
@@ -2993,12 +3036,14 @@ fn accumulate_model_usage(
     entry.5 += cache_read_tokens;
     entry.6 += reasoning_tokens;
     let context_tier = context_tier_min_tokens(model_name, context_tokens);
+    let rates_until = rate_period_until(model_name, timestamp);
     let context = model_context_usage
         .entry(model_key.clone())
         .or_default()
-        .entry(context_tier)
+        .entry((rates_until, context_tier))
         .or_insert_with(|| ModelContextStats {
             min_context_tokens: context_tier,
+            rates_until: rates_until.map(str::to_string),
             ..Default::default()
         });
     let cache_creation_tokens_1h = cache_creation_tokens_1h.min(cache_creation_tokens);
@@ -3017,13 +3062,14 @@ fn accumulate_model_usage(
 
 fn merge_model_context_usage(target: &mut ModelContextUsageMap, source: &ModelContextUsageMap) {
     for (model, buckets) in source {
-        for (min_context_tokens, values) in buckets {
+        for (key, values) in buckets {
             let entry = target
                 .entry(model.clone())
                 .or_default()
-                .entry(*min_context_tokens)
+                .entry(*key)
                 .or_insert_with(|| ModelContextStats {
-                    min_context_tokens: *min_context_tokens,
+                    min_context_tokens: key.1,
+                    rates_until: key.0.map(str::to_string),
                     ..Default::default()
                 });
             entry.token_count += values.token_count;
@@ -3067,7 +3113,7 @@ fn build_model_stats(
                     .get(&model_key)
                     .map(|buckets| buckets.values().cloned().collect::<Vec<_>>())
                     .unwrap_or_default();
-                context_breakdown.sort_by_key(|bucket| bucket.min_context_tokens);
+                context_breakdown.sort_by(cmp_context_buckets);
                 ModelStats {
                     provider_id: Some(provider_id.clone()),
                     model_name: model_name.to_string(),
@@ -3117,6 +3163,7 @@ fn merge_model_stats(
             );
             let fallback = ModelContextStats {
                 min_context_tokens: context_tier,
+                rates_until: None,
                 token_count: model.token_count,
                 input_tokens: model.input_tokens,
                 output_tokens: model.output_tokens,
@@ -3129,7 +3176,7 @@ fn merge_model_stats(
             model_context_usage
                 .entry(model_key)
                 .or_default()
-                .entry(context_tier)
+                .entry((None, context_tier))
                 .and_modify(|entry| {
                     entry.token_count += fallback.token_count;
                     entry.input_tokens += fallback.input_tokens;
@@ -3145,7 +3192,7 @@ fn merge_model_stats(
                 model_context_usage
                     .entry(model_key.clone())
                     .or_default()
-                    .entry(context.min_context_tokens)
+                    .entry(context_bucket_key(&context))
                     .and_modify(|entry| {
                         entry.token_count += context.token_count;
                         entry.input_tokens += context.input_tokens;
@@ -3708,6 +3755,7 @@ fn build_session_token_stats_from_messages(
                     cache_creation_tokens_1h,
                     context_tokens: usage_context_tokens(&usage),
                     source_cost: deduped_source_cost,
+                    timestamp: parsed_timestamp,
                 },
             );
         }
@@ -4114,6 +4162,7 @@ fn get_provider_project_stats_summary(
                         cache_creation_tokens_1h,
                         context_tokens: usage_context_tokens(&usage),
                         source_cost: deduped_source_cost,
+                        timestamp: parsed_ts,
                     },
                 );
             }
@@ -4929,6 +4978,7 @@ fn scan_session_token_accum(
                     cache_creation_tokens_1h,
                     context_tokens: usage_context_tokens(&usage),
                     source_cost: deduped_source_cost,
+                    timestamp: parsed_timestamp,
                 },
             );
         }
@@ -5944,8 +5994,10 @@ pub async fn get_global_stats_summary(
     let mut daily_stats_map: HashMap<String, DailyStats> = HashMap::new();
     let mut activity_map: HashMap<(u8, u8), (u32, u64)> = HashMap::new();
     let mut model_usage_map: HashMap<(StatsProvider, String), ModelUsageAggregate> = HashMap::new();
-    let mut model_context_map: HashMap<(StatsProvider, String), HashMap<u64, ModelContextStats>> =
-        HashMap::new();
+    let mut model_context_map: HashMap<
+        (StatsProvider, String),
+        HashMap<ContextBucketKey, ModelContextStats>,
+    > = HashMap::new();
     let mut model_cost_map: HashMap<(StatsProvider, String), f64> = HashMap::new();
     let mut project_stats_map: HashMap<(StatsProvider, String), ProjectRanking> = HashMap::new();
     let mut provider_stats_map: HashMap<StatsProvider, (u32, u32, u64)> = HashMap::new();
@@ -6030,9 +6082,9 @@ pub async fn get_global_stats_summary(
         }
         for (model, buckets) in stats.model_context_usage {
             let target = model_context_map.entry((provider, model)).or_default();
-            for (min_context_tokens, values) in buckets {
+            for (key, values) in buckets {
                 target
-                    .entry(min_context_tokens)
+                    .entry(key)
                     .and_modify(|entry| {
                         entry.token_count += values.token_count;
                         entry.input_tokens += values.input_tokens;
@@ -6144,7 +6196,7 @@ pub async fn get_global_stats_summary(
                     .get(&(provider, model_key.clone()))
                     .map(|buckets| buckets.values().cloned().collect::<Vec<_>>())
                     .unwrap_or_default();
-                context_breakdown.sort_by_key(|bucket| bucket.min_context_tokens);
+                context_breakdown.sort_by(cmp_context_buckets);
                 let cost_usd = model_cost_map.get(&(provider, model_key.clone())).copied();
                 ModelStats {
                     provider_id: Some(stats_provider_id(provider).to_string()),
@@ -9387,14 +9439,65 @@ mod tests {
         assert_eq!(stats.token_distribution.cache_read, 14732);
         assert_eq!(stats.total_tokens, 6 + 222 + 28644 + 14732);
 
-        // model.msg_count counts rows; model token totals are deduped.
+        // model.msg_count counts rows; model token totals are deduped. The
+        // key carries the service tier, as the cached composition's does.
         let model_entry = stats
             .model_usage
-            .get("claude-opus-4-7")
+            .get(&model_usage_key("claude-opus-4-7", Some("standard")))
             .expect("model entry");
         assert_eq!(model_entry.0, 2, "msg_count counts rows");
         assert_eq!(model_entry.2, 6, "model input tokens deduped");
         assert_eq!(model_entry.3, 222, "model output tokens deduped");
+    }
+
+    #[test]
+    fn test_global_stats_from_messages_bucket_rows_by_rate_period() {
+        // `gemini-2.5-pro`: periods until 2026-11-30 and 2026-12-31.
+        let messages: Vec<ClaudeMessage> = [
+            ("g1", "2026-11-30T23:59:59Z"),
+            ("g2", "2026-12-01T00:00:00Z"),
+            ("g3", "2027-01-01T00:00:00Z"),
+        ]
+        .into_iter()
+        .map(|(uuid, timestamp)| {
+            let mut message = make_assistant_message(
+                uuid,
+                "sess-1",
+                Some(&format!("msg_{uuid}")),
+                timestamp,
+                sample_usage(),
+            );
+            message.model = Some("gemini-2.5-pro".to_string());
+            message
+        })
+        .collect();
+
+        let stats = build_global_session_file_stats_from_messages(
+            StatsProvider::Claude,
+            "test-project".to_string(),
+            "/fixture/project".to_string(),
+            &messages,
+            StatsMode::BillingTotal,
+            None,
+            None,
+        )
+        .expect("stats");
+
+        let mut periods: Vec<(Option<String>, u64)> = stats
+            .model_context_usage
+            .values()
+            .flat_map(HashMap::values)
+            .map(|bucket| (bucket.rates_until.clone(), bucket.input_tokens))
+            .collect();
+        periods.sort();
+        assert_eq!(
+            periods,
+            [
+                (None, 6),
+                (Some("2026-11-30".to_string()), 6),
+                (Some("2026-12-31".to_string()), 6),
+            ]
+        );
     }
 
     #[test]
@@ -10096,7 +10199,7 @@ mod tests {
         context_usage.insert(
             model_key,
             HashMap::from([(
-                272_001,
+                (None, 272_001),
                 ModelContextStats {
                     min_context_tokens: 272_001,
                     token_count: 300,
@@ -10116,6 +10219,88 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].service_tier.as_deref(), Some("fast"));
         assert_eq!(models[0].context_breakdown[0].min_context_tokens, 272_001);
+    }
+
+    /// Rows of one model are bucketed by the rate period of their UTC day and
+    /// the long-context tier; building and merging model stats keeps the
+    /// buckets apart.
+    #[test]
+    fn model_buckets_are_keyed_by_rate_period_and_tier_and_survive_merging() {
+        let at = |stamp: Option<&str>| stamp.and_then(parse_timestamp_utc);
+        let mut model_usage = HashMap::new();
+        let mut context_usage = HashMap::new();
+        let mut costs = HashMap::new();
+        // `gemini-2.5-pro`: periods until 2026-11-30 and 2026-12-31, then the
+        // own rates; long-context from 200k tokens.
+        let rows = [
+            (Some("2026-11-30T23:59:59Z"), 0),
+            (Some("2026-11-30T01:00:00Z"), 250_000),
+            (Some("2026-12-01T00:00:00Z"), 0),
+            (Some("2026-12-31T23:59:59Z"), 250_000),
+            (Some("2027-01-01T00:00:00Z"), 0),
+            (None, 250_000),
+        ];
+        for (stamp, context_tokens) in rows {
+            accumulate_model_usage(
+                &mut model_usage,
+                &mut context_usage,
+                &mut costs,
+                ModelUsageUpdate {
+                    model_name: "gemini-2.5-pro",
+                    service_tier: None,
+                    totals: (100, 10, 0, 0, 0, 110),
+                    cache_creation_tokens_1h: 0,
+                    context_tokens,
+                    source_cost: None,
+                    timestamp: at(stamp),
+                },
+            );
+        }
+        let key = model_usage_key("gemini-2.5-pro", None);
+        let expected: Vec<(Option<&str>, u64)> = vec![
+            (None, 0),
+            (None, 200_001),
+            (Some("2026-11-30"), 0),
+            (Some("2026-11-30"), 200_001),
+            (Some("2026-12-31"), 0),
+            (Some("2026-12-31"), 200_001),
+        ];
+        let mut keys: Vec<_> = context_usage[&key].keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, expected, "one bucket per period and tier");
+        for (bucket_key, bucket) in &context_usage[&key] {
+            assert_eq!(bucket.input_tokens, 100, "{bucket_key:?}: one row each");
+            assert_eq!(bucket.rates_until.as_deref(), bucket_key.0);
+            assert_eq!(bucket.min_context_tokens, bucket_key.1);
+        }
+
+        // Built (ordered by period, then tier), then merged twice into
+        // another aggregate, as a project of two files is.
+        let models = build_model_stats(StatsProvider::Claude, model_usage, context_usage, costs);
+        let built: Vec<(Option<&str>, u64)> = models[0]
+            .context_breakdown
+            .iter()
+            .map(|b| (b.rates_until.as_deref(), b.min_context_tokens))
+            .collect();
+        assert_eq!(built, expected);
+        let mut merged_usage = HashMap::new();
+        let mut merged_context: ModelContextUsageMap = HashMap::new();
+        let mut merged_costs = HashMap::new();
+        for _ in 0..2 {
+            merge_model_stats(
+                &mut merged_usage,
+                &mut merged_context,
+                &mut merged_costs,
+                models.clone(),
+            );
+        }
+        let mut merged_keys: Vec<_> = merged_context[&key].keys().copied().collect();
+        merged_keys.sort_unstable();
+        assert_eq!(merged_keys, expected);
+        for (bucket_key, bucket) in &merged_context[&key] {
+            assert_eq!(bucket.input_tokens, 200, "{bucket_key:?}");
+            assert_eq!(bucket.rates_until.as_deref(), bucket_key.0);
+        }
     }
 
     #[test]
