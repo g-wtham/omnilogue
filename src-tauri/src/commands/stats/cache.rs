@@ -55,6 +55,16 @@
 //! cold scan itself is already nondeterministic for them. Provider
 //! (non-Claude) stats paths are not cached: their session paths are virtual
 //! (`opencode://` …) and carry no `(size, mtime)` identity.
+//!
+//! ## Rate periods
+//!
+//! Each model bucket of a [`DayBucket`] is also keyed by the price table's
+//! rate period (`ModelContextStats::rates_until`), cut from the row's own UTC
+//! timestamp at the table's `earlierRates` boundaries. The table is embedded
+//! at compile time and this cache lives in memory only, so an entry can never
+//! outlive the boundaries it was built with: a table edit is a new binary and
+//! an empty cache. A cache that is ever persisted must carry a hash of the
+//! table (`PRICE_TABLE_JSON` in `usage_breakdown/ranking.rs`) in its key.
 
 use super::session_files::{self, FileId};
 use super::{
@@ -407,27 +417,12 @@ impl DayBucket {
         }
     }
 
-    fn record_model_usage(
-        &mut self,
-        model_name: &str,
-        totals: (u64, u64, u64, u64, u64, u64),
-        service_tier: Option<&str>,
-        cache_creation_tokens_1h: u64,
-        context_tokens: u64,
-        cost_usd: Option<f64>,
-    ) {
+    fn record_model_usage(&mut self, update: super::ModelUsageUpdate<'_>) {
         super::accumulate_model_usage(
             &mut self.model_usage,
             &mut self.model_context_usage,
             &mut self.model_costs,
-            super::ModelUsageUpdate {
-                model_name,
-                service_tier,
-                totals,
-                cache_creation_tokens_1h,
-                context_tokens,
-                source_cost: cost_usd,
-            },
+            update,
         );
     }
 }
@@ -544,14 +539,15 @@ pub(super) fn build_global_file_aggregate(file: &File, mode: StatsMode) -> Optio
             || totals.5 > 0
             || deduped_source_cost.is_some()
         {
-            bucket.record_model_usage(
+            bucket.record_model_usage(super::ModelUsageUpdate {
                 model_name,
+                service_tier: usage.service_tier.as_deref(),
                 totals,
-                usage.service_tier.as_deref(),
-                growth.cache_creation_tokens_1h,
-                usage_context_tokens(&usage),
-                deduped_source_cost,
-            );
+                cache_creation_tokens_1h: growth.cache_creation_tokens_1h,
+                context_tokens: usage_context_tokens(&usage),
+                source_cost: deduped_source_cost,
+                timestamp: parsed_ts,
+            });
         }
         track_tool_usage_from_global_entry(&entry, &mut bucket.tool_usage);
         track_skill_and_subagent_usage_from_global_entry(
@@ -649,14 +645,15 @@ pub(super) fn build_message_file_aggregate(file: &File, mode: StatsMode) -> Opti
         bucket.recording.observe(&message);
         let model_name = message.model.as_deref().unwrap_or(UNKNOWN_MODEL_NAME);
         if message.model.is_some() || totals.5 > 0 || deduped_source_cost.is_some() {
-            bucket.record_model_usage(
+            bucket.record_model_usage(super::ModelUsageUpdate {
                 model_name,
+                service_tier: usage.service_tier.as_deref(),
                 totals,
-                usage.service_tier.as_deref(),
-                growth.cache_creation_tokens_1h,
-                usage_context_tokens(&usage),
-                deduped_source_cost,
-            );
+                cache_creation_tokens_1h: growth.cache_creation_tokens_1h,
+                context_tokens: usage_context_tokens(&usage),
+                source_cost: deduped_source_cost,
+                timestamp: parsed_ts,
+            });
         }
         track_tool_usage(&message, &mut bucket.tool_usage);
         track_skill_and_subagent_usage(
@@ -1250,6 +1247,11 @@ mod tests {
         assert_eq!(a.activity_data, b.activity_data, "activity_data");
         assert_eq!(a.model_usage, b.model_usage, "model_usage");
         assert_eq!(
+            context_buckets(&a.model_context_usage),
+            context_buckets(&b.model_context_usage),
+            "model_context_usage"
+        );
+        assert_eq!(
             a.session_duration_minutes, b.session_duration_minutes,
             "session_duration_minutes"
         );
@@ -1508,6 +1510,90 @@ mod tests {
         );
         assert_project_stats_eq(&billing_again, &billing);
         assert_project_stats_eq(&conversation_again, &conversation);
+    }
+
+    /// Every context bucket: (model, `rates_until`, tier) -> (input, output).
+    fn context_buckets(
+        usage: &ModelContextUsageMap,
+    ) -> BTreeMap<(String, Option<String>, u64), (u64, u64)> {
+        usage
+            .iter()
+            .flat_map(|(model, buckets)| {
+                buckets.values().map(move |bucket| {
+                    (
+                        (
+                            model.clone(),
+                            bucket.rates_until.clone(),
+                            bucket.min_context_tokens,
+                        ),
+                        (bucket.input_tokens, bucket.output_tokens),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn gemini_line(uuid: &str, ts: &str, input: u64) -> String {
+        let ts_field = if ts.is_empty() {
+            String::new()
+        } else {
+            format!(r#""timestamp":"{ts}","#)
+        };
+        format!(
+            r#"{{"uuid":"{uuid}","sessionId":"s1",{ts_field}"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"ok"}}],"id":"m-{uuid}","model":"gemini-2.5-pro","usage":{{"input_tokens":{input},"output_tokens":1}}}}}}"#
+        )
+    }
+
+    #[test]
+    /// The cold global scan and the cached composition bucket a model's rows
+    /// by the table's rate period of their UTC day (`gemini-2.5-pro`: periods
+    /// until 2026-11-30 and 2026-12-31); an undated row has no period.
+    fn test_global_scan_and_composition_bucket_rows_by_rate_period() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let project_dir = temp_dir.path().join("demo-project");
+        fs::create_dir_all(&project_dir).expect("project dir");
+        let file = project_dir.join("session-gemini.jsonl");
+        write_session(
+            &file,
+            &[
+                gemini_line("g1", "2026-11-30T23:59:59Z", 100),
+                gemini_line("g2", "2026-12-01T00:00:00Z", 200),
+                gemini_line("g3", "2027-01-01T00:00:00Z", 300),
+                gemini_line("g4", "", 400),
+            ],
+        );
+
+        let scanned = scan_session_file_for_global_stats(
+            &file,
+            &root_of(&file),
+            file.parent().unwrap(),
+            StatsMode::BillingTotal,
+            None,
+            None,
+        )
+        .expect("scan produces stats");
+        let model = "gemini-2.5-pro".to_string();
+        let expected: BTreeMap<_, _> = [
+            ((model.clone(), None, 0), (700, 2)),
+            ((model.clone(), Some("2026-11-30".to_string()), 0), (100, 1)),
+            ((model, Some("2026-12-31".to_string()), 0), (200, 1)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(context_buckets(&scanned.model_context_usage), expected);
+
+        let aggregate =
+            build_global_file_aggregate(&opened(&file), StatsMode::BillingTotal).unwrap();
+        let Composed::Ready(composed) = compose_global(
+            &aggregate,
+            "demo-project".into(),
+            file.parent().unwrap().to_string_lossy().to_string(),
+            None,
+            None,
+        ) else {
+            panic!("unfiltered composition must be ready");
+        };
+        assert_eq!(context_buckets(&composed.model_context_usage), expected);
     }
 
     #[test]
