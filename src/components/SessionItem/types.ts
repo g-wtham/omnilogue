@@ -72,6 +72,8 @@ export interface SessionNameEditorProps {
   onNativeRenameClick: (e: React.MouseEvent) => void;
   onCopySessionId: (e: React.MouseEvent) => void;
   onCopyResumeCommand: (e: React.MouseEvent) => void;
+  /** Resume the session in a new terminal window. Omitted: no such item. */
+  onOpenInTerminal?: (e: React.MouseEvent) => void;
   onCopyFilePath: (e: React.MouseEvent) => void;
   onRevealInFinder: (e: React.MouseEvent) => void;
   onMoveSession: (e: React.MouseEvent) => void;

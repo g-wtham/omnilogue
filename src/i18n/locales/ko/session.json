@@ -178,6 +178,8 @@
   "session.selection.deleteSuccess": "세션 {{count}}개 삭제됨",
   "session.selection.deletePartial": "{{deleted}}개 삭제, {{failed}}개 실패",
   "session.copyResumeCommand": "재개 명령어 복사",
+  "session.openInTerminal": "터미널에서 열기",
+  "session.openedInTerminal": "터미널에서 열었습니다",
   "session.withCustomArguments": "사용자 정의 인수 포함",
   "session.editCustomArguments": "사용자 정의 인수 편집…",
   "session.openInNewWindow": "새 창에서 열기",

@@ -178,6 +178,8 @@
   "session.selection.deleteSuccess": "已删除 {{count}} 个会话",
   "session.selection.deletePartial": "已删除 {{deleted}} 个，失败 {{failed}} 个",
   "session.copyResumeCommand": "复制恢复命令",
+  "session.openInTerminal": "在终端中打开",
+  "session.openedInTerminal": "已在终端中打开",
   "session.withCustomArguments": "包含自定义参数",
   "session.editCustomArguments": "编辑自定义参数…",
   "session.openInNewWindow": "在新窗口中打开",

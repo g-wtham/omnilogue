@@ -178,6 +178,8 @@
   "session.selection.deleteSuccess": "已刪除 {{count}} 個會話",
   "session.selection.deletePartial": "已刪除 {{deleted}} 個，失敗 {{failed}} 個",
   "session.copyResumeCommand": "複製恢復命令",
+  "session.openInTerminal": "在終端機中開啟",
+  "session.openedInTerminal": "已在終端機中開啟",
   "session.withCustomArguments": "含自訂參數",
   "session.editCustomArguments": "編輯自訂參數…",
   "session.openInNewWindow": "在新視窗中開啟",

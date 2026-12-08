@@ -22,6 +22,7 @@ import { parseResumeArgs } from "@/utils/resumeArgs";
 import { isPromptHistorySession } from "@/utils/promptHistory";
 import type { ClaudeProject, ClaudeSession } from "@/types";
 import { copyTextToClipboard } from "@/utils/clipboard";
+import { openResumeInTerminal } from "@/utils/openResumeInTerminal";
 import { projectListing } from "@/navigation/library";
 import { findSession } from "@/navigation/openSessionRef";
 import type { SessionRef } from "@/navigation/place";
@@ -311,6 +312,27 @@ export function useSessionEditing(session: ClaudeSession, owner?: ClaudeProject)
       t,
       userMetadata?.settings?.resumeCliArgs,
     ]
+  );
+
+  const handleOpenInTerminal = useCallback(
+    async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      setIsContextMenuOpen(false);
+      if (!supportsResumeCommand) {
+        toast.error(t("session.copyResumeCommandError", "Resume command unavailable"));
+        return;
+      }
+      try {
+        await openResumeInTerminal(session, projectCwd);
+        toast.success(t("session.openedInTerminal", "Opened in terminal"));
+      } catch (error) {
+        console.error("[session] open in terminal failed", error);
+        toast.error(t("session.selection.resumeError", "Failed to open terminal"), {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    [projectCwd, session, supportsResumeCommand, t]
   );
 
   const handleCopyFilePath = useCallback(
@@ -613,6 +635,7 @@ export function useSessionEditing(session: ClaudeSession, owner?: ClaudeProject)
     handleRenameClick,
     handleCopySessionId,
     handleCopyResumeCommand,
+    handleOpenInTerminal,
     handleCopyFilePath,
     handleRevealInFinder,
     handleDeleteSession,

@@ -1,4 +1,4 @@
-import { ChevronDown, Copy, SquareTerminal, SlidersHorizontal } from "lucide-react";
+import { ChevronDown, Copy, Play, SquareTerminal, SlidersHorizontal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -11,6 +11,7 @@ import {
 import { cn } from "@/lib/utils";
 import type { ClaudeProject, ClaudeSession, ProviderId } from "@/types";
 import { copyTextToClipboard } from "@/utils/clipboard";
+import { openResumeInTerminal } from "@/utils/openResumeInTerminal";
 import { getResumeCommand } from "@/utils/providers";
 import { parseResumeArgs } from "@/utils/resumeArgs";
 import { isProjectPathUnavailable } from "@/utils/pathUtils";
@@ -65,6 +66,18 @@ export const SessionCopyMenu = ({
     }
   };
 
+  const openInTerminal = async () => {
+    try {
+      await openResumeInTerminal(session, project?.actual_path || undefined);
+      toast.success(t("session.openedInTerminal", "Opened in terminal"));
+    } catch (error) {
+      console.error("[session] open in terminal failed", error);
+      toast.error(t("session.selection.resumeError", "Failed to open terminal"), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -100,6 +113,14 @@ export const SessionCopyMenu = ({
         </DropdownMenuItem>
         {resumeCommand && (
           <>
+            <DropdownMenuItem
+              onSelect={() => {
+                void openInTerminal();
+              }}
+            >
+              <Play className="mr-2 h-4 w-4" />
+              {t("session.openInTerminal", "Open in Terminal")}
+            </DropdownMenuItem>
             <DropdownMenuItem
               onSelect={() => {
                 void copyToClipboard(

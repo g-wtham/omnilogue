@@ -59,6 +59,7 @@ export const SessionNameEditor: React.FC<SessionNameEditorProps> = ({
   onNativeRenameClick,
   onCopySessionId,
   onCopyResumeCommand,
+  onOpenInTerminal,
   onCopyFilePath,
   onRevealInFinder,
   onMoveSession,
@@ -247,6 +248,12 @@ export const SessionNameEditor: React.FC<SessionNameEditorProps> = ({
             <Copy className="w-3.5 h-3.5 mr-2" />
             {t("session.copySessionId", "Copy Session ID")}
           </DropdownMenuItem>
+          {supportsResumeCommand && onOpenInTerminal && (
+            <DropdownMenuItem onClick={onOpenInTerminal}>
+              <SquareTerminal className="w-3.5 h-3.5 mr-2" />
+              {t("session.openInTerminal", "Open in Terminal")}
+            </DropdownMenuItem>
+          )}
           {supportsResumeCommand && (
             <DropdownMenuItem onClick={onCopyResumeCommand}>
               <Play className="w-3.5 h-3.5 mr-2" />

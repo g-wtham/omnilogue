@@ -178,6 +178,8 @@
   "session.selection.deleteSuccess": "{{count}}件のセッションを削除しました",
   "session.selection.deletePartial": "{{deleted}}件削除、{{failed}}件失敗",
   "session.copyResumeCommand": "再開コマンドをコピー",
+  "session.openInTerminal": "ターミナルで開く",
+  "session.openedInTerminal": "ターミナルで開きました",
   "session.withCustomArguments": "カスタム引数付き",
   "session.editCustomArguments": "カスタム引数を編集…",
   "session.openInNewWindow": "新しいウインドウで開く",

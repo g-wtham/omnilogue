@@ -42,6 +42,8 @@ interface SessionContextMenuProps {
   onNativeRenameClick: (e: React.MouseEvent) => void;
   onCopySessionId: (e: React.MouseEvent) => void;
   onCopyResumeCommand: (e: React.MouseEvent) => void;
+  /** Resume the session in a new terminal window. Omitted: no such item. */
+  onOpenInTerminal?: (e: React.MouseEvent) => void;
   onCopyFilePath: (e: React.MouseEvent) => void;
   onRevealInFinder: (e: React.MouseEvent) => void;
   onMoveSession: (e: React.MouseEvent) => void;
@@ -86,6 +88,7 @@ export const SessionContextMenu: React.FC<SessionContextMenuProps> = ({
   onNativeRenameClick,
   onCopySessionId,
   onCopyResumeCommand,
+  onOpenInTerminal,
   onCopyFilePath,
   onRevealInFinder,
   onMoveSession,
@@ -289,6 +292,13 @@ export const SessionContextMenu: React.FC<SessionContextMenuProps> = ({
           <Copy className="w-3.5 h-3.5" />
           <span>{t("session.copySessionId", "Copy Session ID")}</span>
         </button>
+
+        {supportsResumeCommand && onOpenInTerminal && (
+          <button type="button" role="menuitem" onClick={handleAction(onOpenInTerminal)} className={menuItemClass}>
+            <SquareTerminal className="w-3.5 h-3.5" />
+            <span>{t("session.openInTerminal", "Open in Terminal")}</span>
+          </button>
+        )}
 
         {supportsResumeCommand && (
           <button type="button" role="menuitem" onClick={handleAction(onCopyResumeCommand)} className={menuItemClass}>

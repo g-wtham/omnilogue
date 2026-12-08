@@ -183,6 +183,8 @@
   "session.selection.deleteSuccess": "Deleted {{count}} session(s)",
   "session.selection.deletePartial": "Deleted {{deleted}}, failed {{failed}}",
   "session.copyResumeCommand": "Copy Resume Command",
+  "session.openInTerminal": "Open in Terminal",
+  "session.openedInTerminal": "Opened in terminal",
   "session.withCustomArguments": "with custom arguments",
   "session.editCustomArguments": "Edit custom arguments…",
   "session.openInNewWindow": "Open in New Window",
