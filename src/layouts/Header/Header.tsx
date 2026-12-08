@@ -21,6 +21,7 @@ import { MobileTabsButton } from "@/layouts/shell/MobileTabsButton";
 import { SettingDropdown } from "./SettingDropdown";
 import { getProjectDisplayName } from "@/utils/pathUtils";
 import { SessionCopyMenu } from "./SessionCopyMenu";
+import { OpenInTerminalButton } from "./OpenInTerminalButton";
 import { INSPECTOR_ID, INSPECTOR_TOGGLE_ID } from "@/components/Inspector/inspectorFocus";
 import { isInspectorPlace } from "@/components/Inspector/inspectorAvailability";
 import { placeNameKey } from "@/navigation/placeNames";
@@ -311,6 +312,9 @@ export const Header = ({ analyticsActions, analyticsComputed, updater }: HeaderP
 
       {/* Right: actions. */}
       <div className="relative z-10 flex min-w-0 flex-1 basis-0 items-center justify-end gap-1">
+        {selectedSession && computed.isMessagesView && (
+          <OpenInTerminalButton project={selectedProject} session={selectedSession} />
+        )}
         {selectedSession && computed.isMessagesView && (
           <SessionCopyMenu compact project={selectedProject} session={selectedSession} />
         )}
